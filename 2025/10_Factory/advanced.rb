@@ -1,4 +1,11 @@
 input_file = ARGV[0]
+verify = ARGV.include?('--verify')
+visualize = ARGV.include?('--visualize')
+run_machine = if ARGV.include?('--run')
+  ARGV[ARGV.index('--run') +1].to_i
+else
+  false
+end
 
 class Machine
   attr_accessor :expected_lights, :buttons, :joltage_requirements
@@ -38,100 +45,115 @@ end
 
 machines = File.readlines(input_file).map {|l| Machine.new(l) }
 
-def find_arrangement(given, expected, buttons)
-  joltage_buttons = expected.size.times.map do |i|
-    j_buttons = []
-    buttons.each_with_index {|b,j| j_buttons << j if b.include?(i) }
-    [i, j_buttons]
-  end.to_h.reject {|_,b| b.empty?}
+def gaussian_triangle(matrix, result)
+  a = matrix.map(&:dup)
+  b = result.dup
+  h,k = [0,0]
+  m,n = [a.size, a[0].size]
 
-  # Pick joltage affected by the lowest amount of buttons
-  lowest_complexity, joltages = joltage_buttons.group_by {|_,b| b.size}.sort_by {|s,_| s}.first
-  candidates = []
-  joltages.sort_by {|ji, _| expected[ji] }.each do |joltage_index, joltage_button_indices|
-    missing_joltage = expected[joltage_index] - given[joltage_index]
-    if lowest_complexity == 1
-      button = buttons[joltage_button_indices[0]]
-      candidates << [[button, missing_joltage]]
-    elsif lowest_complexity == 2
-      button1 = buttons[joltage_button_indices[0]]
-      button2 = buttons[joltage_button_indices[1]]
-      (0..missing_joltage).each do |delta|
-        candidates += [[[button1, delta], [button2, missing_joltage - delta]]]
-      end
-    elsif lowest_complexity == 3
-      button1 = buttons[joltage_button_indices[0]]
-      button2 = buttons[joltage_button_indices[1]]
-      button3 = buttons[joltage_button_indices[2]]
-      (0..missing_joltage).each do |i|
-        (0..missing_joltage-i).each do |j|
-          candidates += [[
-            [button1, i],
-            [button2, j],
-            [button3, missing_joltage - i - j]
-          ]]
+  while (h < m and k < n) do
+    i_max = (h..m-1).max {|i0,i1| a[i0][k].abs <=> a[i1][k].abs }
+    if a[i_max][k] == 0
+      k += 1
+    else
+      a[h], a[i_max] = [a[i_max], a[h]]
+      b[h], b[i_max] = [b[i_max], b[h]]
+      (h+1..m-1).each do |i|
+        # f = a[i][k] / a[h][k]
+        # With a[i][k] = X0 and a[h][k] = X1,
+        #   we want only integers (but as small as possible)
+        #   but we don't know if X1 divides X0
+        #   so we multiply the whole line by LCM(X0,X1)/X0
+        #   and end up with X0 * LCM(X0,X1) / (X0 * X1) = LCM(X0,X1)/X1
+        #   which is an integer by definition
+        lcm = a[i][k].lcm(a[h][k])
+        scaler = a[i][k].zero? ? 1 : lcm / a[i][k]
+        f = lcm / a[h][k] # = scaler * a[i][k] / a[h][k] but more reliable
+        a[i][k] = 0
+        b[i] = b[i] * scaler - b[h] * f
+        (k+1..n-1).each do |j|
+          a[i][j] = a[i][j] * scaler - a[h][j] * f
         end
       end
-    elsif lowest_complexity == 4
-      button1 = buttons[joltage_button_indices[0]]
-      button2 = buttons[joltage_button_indices[1]]
-      button3 = buttons[joltage_button_indices[2]]
-      button4 = buttons[joltage_button_indices[3]]
-      (0..missing_joltage).each do |i|
-        (0..missing_joltage-i).each do |j|
-          (0..missing_joltage-i-j).each do |k|
-            candidates += [[
-              [button1, i],
-              [button2, j],
-              [button3, k],
-              [button4, missing_joltage-i-j-k]
-            ]]
-          end
-        end
-      end
-    else
-      raise StandardError, "Cannot process complexity > 3 (given complexity is #{lowest_complexity})" 
+      h += 1
+      k += 1
     end
   end
+  return [a,b]
+end
 
-  possible_arrangements = []
-  candidates.each do |button_pushes|
-    new_state = given.dup
-    remaining_buttons = buttons.dup
-    candidate_presses = 0
-    button_pushes.each do |button, pushes|
-      button.each {|index| new_state[index] += pushes}
-      candidate_presses += pushes
-      remaining_buttons.delete(button)
-    end
-    # Check if this candidate overshoots any of the requirements
-    next if new_state.each_with_index.any? {|s,i| s > expected[i]}
+class ResolutionError < StandardError; end
 
-    if new_state == expected
-      possible_arrangements << button_pushes
-    elsif remaining_buttons.none?
-      # We're out of buttons, and not at the correct result, this is going nowhere
-      next
-    else
-      sub_arrangement = find_arrangement(new_state, expected, remaining_buttons)
-      next if sub_arrangement.nil?
-      possible_arrangements << button_pushes + sub_arrangement
-    end
+def recursive_resolve_row(index, matrix, result, current_solution)
+  puts "Solving row #{index}: #{current_solution}"
+  row = matrix[index]
+  first_non_zero = row.find_index {|i| !i.zero? }
+  if first_non_zero.nil?
+    # Could be resolved
+    return nil unless result[index].zero?
+    return recursive_resolve_row(index + 1, matrix, result, current_solution)
   end
 
-  return nil if possible_arrangements.empty?
-  return possible_arrangements.sort_by {|arr| arr.map {|_, c| c}.sum}.first
+  degrees_of_freedom = (first_non_zero..row.size-1).select do |k|
+    next false if row[k].zero?
+    matrix.first(index).all? {|preceding_row| preceding_row[k].zero? }
+  end
+
+  remaining_value = result[index] - current_solution.each_with_index.map { |s,i| s*row[i] }.sum
+  new_solution = nil
+  sub_solutions = degrees_of_freedom.map do |k|
+    q, r = remaining_value.divmod(row[k])
+    next nil unless r.zero?
+    next nil if q < 0 
+
+    solution = current_solution.dup
+    solution[k] = q
+
+    if index < matrix.size - 1
+      solution = recursive_resolve_row(index + 1, matrix, result, solution)
+    end
+    solution
+  end.compact
+  new_solution = sub_solutions.sort_by {|solution| solution.sum}.first
+
+  return new_solution
+end
+
+def resolve_matrix(triangle_matrix, result)
+  solution = triangle_matrix[0].size.times.map { 0 }
+  return recursive_resolve_row(0, triangle_matrix.reverse, result.reverse, solution)
+end
+
+def puts_matrix_and_result(matrix, result)
+  puts matrix.each_with_index.map {|row, i| "#{row.join(' ')} | #{result[i]}" }
+end
+
+def verify_solution(solution, machine)
+  result = machine.joltage_requirements.map {0}
+  solution.each_with_index do |value, i|
+    machine.buttons[i].each {|j| result[j] += value}
+  end
+  return result == machine.joltage_requirements
 end
 
 total = 0
-machines.each_with_index do |machine, index|
-  print "\r[#{index}/#{machines.count}]"
-  arrangement = find_arrangement(
-    machine.joltage_requirements.map { 0 },
-    machine.joltage_requirements,
-    machine.buttons)
-  raise StandardError if arrangement.nil?
-  total += arrangement.map {|_, c| c}.sum
+raise ArgumentError, "No machine #{run_machine}" if run_machine and run_machine > machines.count
+machines_to_run = run_machine ? machines.each_with_index.drop(run_machine).take(1) : machines.each_with_index
+machines_to_run.each do |machine, index|
+  matrix = machine.joltage_requirements.each_with_index.map do |_, i|
+    machine.buttons.map { |button| button.include?(i) ? 1 : 0 }
+  end
+  puts_matrix_and_result(matrix, machine.joltage_requirements) if visualize
+  reduced_matrix, reduced_result = gaussian_triangle(matrix, machine.joltage_requirements)
+  puts '-' * (matrix[0].size * 2 + 3) if visualize
+  puts_matrix_and_result(reduced_matrix, reduced_result) if visualize
+  solution = resolve_matrix(reduced_matrix, reduced_result)
+  raise ResolutionError, "[#{index}] No solution found" if solution.nil?
+  raise ResolutionError, "[#{index}] Incorrect solution" if verify and !verify_solution(solution, machine)
+  puts solution.inspect if visualize
+  puts '=' * (matrix[0].size * 2 + 3) if visualize
+  total += solution.sum
 end
 
 puts total
+
